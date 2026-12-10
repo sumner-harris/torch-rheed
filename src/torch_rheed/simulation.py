@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import math
 from pathlib import Path
 
@@ -660,30 +661,42 @@ def _sp6_sample_grid(
     return sample_z, step_count, step_size
 
 
+def _hermitian_index_tensors(
+    nb: int,
+    iv: list[list[int]],
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Upper-triangle (row, col) positions of U(z) and their beam-difference indices."""
+
+    if nb <= 1:
+        return None
+    rows, cols = torch.triu_indices(nb, nb, offset=1)
+    iv_table = torch.as_tensor(iv, dtype=torch.long)
+    gather = iv_table[cols, rows]
+    return rows.to(device), cols.to(device), gather.to(device)
+
+
 def _potential_hermitian(
     nb: int,
     v: torch.Tensor,
     vi: torch.Tensor,
     iv: list[list[int]],
+    index_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Assemble U(z)^H for every leading batch/sample dimension."""
+    """Assemble U(z)^H for every leading batch/sample dimension.
+
+    ``index_tensors`` may be precomputed with ``_hermitian_index_tensors`` so the
+    upper-triangle bookkeeping is not rebuilt on every call.
+    """
 
     result = torch.zeros((*v.shape[:-1], nb, nb), dtype=torch.complex128, device=v.device)
     diagonal = torch.arange(nb, device=v.device)
     result[..., diagonal, diagonal] = torch.conj(v[..., 0] + vi[..., 0]).unsqueeze(-1)
 
     if nb > 1:
-        upper_rows: list[int] = []
-        upper_cols: list[int] = []
-        indices: list[int] = []
-        for row in range(nb):
-            for col in range(row + 1, nb):
-                upper_rows.append(row)
-                upper_cols.append(col)
-                indices.append(iv[col][row])
-        rows = torch.tensor(upper_rows, dtype=torch.long, device=v.device)
-        cols = torch.tensor(upper_cols, dtype=torch.long, device=v.device)
-        gather = torch.tensor(indices, dtype=torch.long, device=v.device)
+        if index_tensors is None:
+            index_tensors = _hermitian_index_tensors(nb, iv, v.device)
+        rows, cols, gather = index_tensors
         result[..., rows, cols] = torch.conj(v.index_select(-1, gather) + vi.index_select(-1, gather))
         result[..., cols, rows] = v.index_select(-1, gather) - vi.index_select(-1, gather)
     return result
@@ -726,13 +739,20 @@ def _rhst_normalize(
 def _integrate_sp6_reflection(
     initial_reflection: torch.Tensor,
     gma: torch.Tensor,
-    potential_h: torch.Tensor,
+    potential_h: torch.Tensor | Callable[[int], torch.Tensor],
     step_counts: torch.Tensor,
     step_sizes: torch.Tensor,
     *,
     rhst_threshold: float,
 ) -> torch.Tensor:
-    """Propagate surface reflection matrices with sixth-order BAB splitting."""
+    """Propagate surface reflection matrices with sixth-order BAB splitting.
+
+    ``potential_h`` is either the full ``(n_structures, n_samples, nb, nb)``
+    stack of U(z)^H matrices, or a callable returning the
+    ``(n_structures, nb, nb)`` matrices for one sample index. The callable form
+    lets the caller build each sample on demand instead of holding every
+    nb x nb matrix in memory at once; both give identical results.
+    """
 
     if rhst_threshold <= 1.0:
         raise ValueError("rhst_threshold must be greater than 1")
@@ -740,8 +760,15 @@ def _integrate_sp6_reflection(
     max_steps = int(step_counts.max().item())
     if max_steps == 0:
         return initial_reflection
-    if potential_h.shape[:2] != (n_structures, max_steps * _SP6_STAGES + 1):
-        raise ValueError("potential_h does not match the requested SP6 step grid")
+    if callable(potential_h):
+        potential_at = potential_h
+    else:
+        if potential_h.shape[:2] != (n_structures, max_steps * _SP6_STAGES + 1):
+            raise ValueError("potential_h does not match the requested SP6 step grid")
+        stack = potential_h
+
+        def potential_at(index: int) -> torch.Tensor:
+            return stack[:, index]
 
     identity = torch.eye(nb, dtype=torch.complex128, device=initial_reflection.device)
     identity_batch = identity.expand(n_structures, n_angles, -1, -1)
@@ -759,14 +786,14 @@ def _integrate_sp6_reflection(
         active_structure = step < step_counts
         active = active_structure.view(n_structures, 1, 1, 1)
         for stage, (cb, ca) in enumerate(zip(b_coefficients[:-1], a_coefficients, strict=True)):
-            u_h = potential_h[:, step * _SP6_STAGES + stage].unsqueeze(1)
+            u_h = potential_at(step * _SP6_STAGES + stage).unsqueeze(1)
             force = q @ u_h + q * gma_squared_h
             next_p = p - (cb * h) * force
             next_q = q + (ca * h) * next_p
             p = torch.where(active, next_p, p)
             q = torch.where(active, next_q, q)
 
-        endpoint_h = potential_h[:, step * _SP6_STAGES + _SP6_STAGES].unsqueeze(1)
+        endpoint_h = potential_at(step * _SP6_STAGES + _SP6_STAGES).unsqueeze(1)
         endpoint_force = q @ endpoint_h + q * gma_squared_h
         next_p = p - (b_coefficients[-1] * h) * endpoint_force
         p = torch.where(active, next_p, p)
@@ -1396,7 +1423,11 @@ def simulate_rocking_curve_batch(
             f = torch.where(active_layers[:, layer].view(-1, 1, 1, 1), new_f, f)
     else:
         requested_step = integration_step if integration_step is not None else 10.0 * bulk.dz
-        potential_matrices: list[torch.Tensor] = []
+        # Keep only the compact Fourier coefficients v, vi with shape
+        # (n_samples, nv) per structure. U(z)^H is assembled one sample at a time
+        # inside the integrator, so memory scales with nb^2 rather than
+        # n_samples * nb^2 (and is not multiplied again by n_structures).
+        potential_samples: list[tuple[torch.Tensor, torch.Tensor]] = []
         step_counts_list: list[int] = []
         step_sizes_list: list[float] = []
         for surface in surfaces:
@@ -1415,25 +1446,37 @@ def simulate_rocking_curve_batch(
                 gk=gk,
                 sample_z=sample_z,
             )
-            potential_matrices.append(
-                _potential_hermitian(domain.nb, v.transpose(0, 1), vi.transpose(0, 1), iv)
-            )
+            potential_samples.append((v.transpose(0, 1), vi.transpose(0, 1)))
             step_counts_list.append(step_count)
             step_sizes_list.append(step_size)
 
         max_steps = max(step_counts_list)
-        potential_h = torch.zeros(
-            (n_structures, max_steps * _SP6_STAGES + 1, domain.nb, domain.nb),
-            dtype=torch.complex128,
-            device=bulk.device,
-        )
-        for index, matrix_samples in enumerate(potential_matrices):
-            if matrix_samples.shape[0] > 0:
-                potential_h[index, : matrix_samples.shape[0]] = matrix_samples
+        n_samples = max_steps * _SP6_STAGES + 1
+        # Padded samples stay zero, matching the zero padding of the former
+        # full (n_structures, n_samples, nb, nb) stack: U(z) is linear in v, vi.
+        v_stack = torch.zeros((n_structures, n_samples, nv), dtype=torch.complex128, device=bulk.device)
+        vi_stack = torch.zeros_like(v_stack)
+        for index, (v_samples, vi_samples) in enumerate(potential_samples):
+            count = v_samples.shape[0]
+            if count > 0:
+                v_stack[index, :count] = v_samples
+                vi_stack[index, :count] = vi_samples
+        del potential_samples
+        index_tensors = _hermitian_index_tensors(domain.nb, iv, bulk.device)
+
+        def potential_at(sample_index: int) -> torch.Tensor:
+            return _potential_hermitian(
+                domain.nb,
+                v_stack[:, sample_index],
+                vi_stack[:, sample_index],
+                iv,
+                index_tensors,
+            )
+
         f = _integrate_sp6_reflection(
             f,
             gma_batch,
-            potential_h,
+            potential_at,
             torch.tensor(step_counts_list, dtype=torch.long, device=bulk.device),
             torch.tensor(step_sizes_list, dtype=torch.float64, device=bulk.device),
             rhst_threshold=rhst_threshold,
