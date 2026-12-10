@@ -375,15 +375,16 @@ def _scpot(
     vi_scale = positive_sap.unsqueeze(0).expand(nv_use, natm).clone()
     vi_scale[0, :] = abs_sap
 
-    weighted_structure: list[torch.Tensor] = []
     for term in range(4):
         ex = b_all[term, atom_ielm].unsqueeze(0) * z2
         exv = torch.where(ex < uf, torch.exp(-ex) * atom_ocr.unsqueeze(0), torch.zeros_like(ex))
         weighted_st = torch.index_select(asf[:nv_use, term, :], 1, atom_ielm) * st
-        contribution = (weighted_st.unsqueeze(1) * exv.unsqueeze(0)).sum(dim=2)
-        weighted_structure.append(contribution)
-        v[:nv_use, :] += contribution
-        vi[:nv_use, :] += 1j * (weighted_st.mul(vi_scale).unsqueeze(1) * exv.unsqueeze(0)).sum(dim=2)
+        # The atom sum is a matrix product: (nv, natm) @ (natm, ns) -> (nv, ns).
+        # Writing it as a GEMM avoids materialising an (nv, ns, natm) temporary,
+        # which grows with patch area for surface supercells.
+        exv_t = exv.to(weighted_st.dtype).transpose(0, 1)
+        v[:nv_use, :] += weighted_st @ exv_t
+        vi[:nv_use, :] += 1j * (weighted_st.mul(vi_scale) @ exv_t)
 
     if iclr == -1 and negpos > 0:
         v[:, :] = -v
