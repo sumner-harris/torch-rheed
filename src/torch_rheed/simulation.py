@@ -6,6 +6,7 @@ from collections.abc import Callable
 import math
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from .asf import asfparam
@@ -456,8 +457,8 @@ def _blkghk(nb: int, jorg: list[int], nbg: list[int], ih: list[int], ik: list[in
     return len(igh), igh, igk, iv
 
 
-def _srfghk(nb: int, ih: list[int], ik: list[int], igh_seed: list[int], igk_seed: list[int]) -> tuple[int, list[int], list[int], list[list[int]]]:
-    """Build the surface beam-difference lookup table."""
+def _srfghk_loop(nb: int, ih: list[int], ik: list[int], igh_seed: list[int], igk_seed: list[int]) -> tuple[int, list[int], list[int], list[list[int]]]:
+    """Reference beam-difference table built with a linear search (kept for tests and empty seeds)."""
 
     nvm = 1 + nb * (nb - 1) // 2
     igh = list(igh_seed)
@@ -480,6 +481,60 @@ def _srfghk(nb: int, ih: list[int], ik: list[int], igh_seed: list[int], igk_seed
                 igk.append(ik0)
                 iv[l][k] = len(igh) - 1
     return len(igh), igh, igk, iv
+
+
+def _srfghk(nb: int, ih: list[int], ik: list[int], igh_seed: list[int], igk_seed: list[int]) -> tuple[int, list[int], list[int], np.ndarray]:
+    """Build the surface beam-difference lookup table.
+
+    Gives the same table as `_srfghk_loop`: every beam pair (k, l > k) gets the index of the
+    first matching seed entry (searching from index 1), and new differences are appended in
+    the order the pairs are visited. The table is returned as an (nb, nb) integer array.
+    """
+
+    n_seed_total = len(igh_seed)
+    if n_seed_total == 0:
+        nv, igh, igk, iv_list = _srfghk_loop(nb, ih, ik, igh_seed, igk_seed)
+        return nv, igh, igk, np.asarray(iv_list, dtype=np.int64).reshape(nb, nb)
+
+    nvm = 1 + nb * (nb - 1) // 2
+    iv = np.zeros((nb, nb), dtype=np.int64)
+    if nb < 2:
+        return n_seed_total, list(igh_seed), list(igk_seed), iv
+
+    ih_arr = np.asarray(ih, dtype=np.int64)
+    ik_arr = np.asarray(ik, dtype=np.int64)
+    # np.triu_indices is row-major, so pairs come in the loop's order: k outer, l inner.
+    k_idx, l_idx = np.triu_indices(nb, 1)
+    dh = ih_arr[l_idx] - ih_arr[k_idx]
+    dk = ik_arr[l_idx] - ik_arr[k_idx]
+
+    # Seed entries from index 1 can be matched; index 0 never is.
+    seed_h = np.asarray(igh_seed[1:], dtype=np.int64)
+    seed_k = np.asarray(igk_seed[1:], dtype=np.int64)
+    n_seed = seed_h.size
+    all_h = np.concatenate((seed_h, dh))
+    all_k = np.concatenate((seed_k, dk))
+    k_min = int(all_k.min())
+    span_k = int(all_k.max()) - k_min + 1
+    keys = (all_h - int(all_h.min())) * span_k + (all_k - k_min)
+
+    _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+    inverse = inverse.reshape(-1)
+    table_id = np.empty(first.size, dtype=np.int64)
+    in_seed = first < n_seed
+    table_id[in_seed] = first[in_seed] + 1
+    new_keys = np.nonzero(~in_seed)[0]
+    new_keys = new_keys[np.argsort(first[new_keys], kind="stable")]
+    table_id[new_keys] = n_seed_total + np.arange(new_keys.size, dtype=np.int64)
+
+    nv = n_seed_total + new_keys.size
+    if nv > nvm:
+        raise ValueError(f"surface beam-difference table overflow: {nv - 1} >= {nvm}")
+
+    iv[l_idx, k_idx] = table_id[inverse[n_seed:]]
+    igh = list(igh_seed) + all_h[first[new_keys]].tolist()
+    igk = list(igk_seed) + all_k[first[new_keys]].tolist()
+    return nv, igh, igk, iv
 
 
 def _right_solve(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -663,7 +718,7 @@ def _sp6_sample_grid(
 
 def _hermitian_index_tensors(
     nb: int,
-    iv: list[list[int]],
+    iv: list[list[int]] | np.ndarray,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Upper-triangle (row, col) positions of U(z) and their beam-difference indices."""
