@@ -305,6 +305,10 @@ def _asfcef(
     return asf.permute(0, 2, 1).contiguous()
 
 
+# Upper bound on elements per (nv, atom-chunk) array in _scpot (2**24 complex128 = 256 MiB).
+_SCPOT_CHUNK_ELEMENTS = 2**24
+
+
 def _scpot(
     nv_use: int,
     ns: int,
@@ -362,8 +366,6 @@ def _scpot(
     ys = ys - torch.floor(ys + 1e-4)
     xb = ma * xs + na * ys
     yb = mb * xs + nb * ys
-    gr = gh[:nv_use].unsqueeze(1) * (dx + xb).unsqueeze(0) + gk[:nv_use].unsqueeze(1) * (dy + yb).unsqueeze(0)
-    st = torch.complex(torch.cos(gr), torch.sin(gr))
 
     if sample_z is None:
         layer_z = dz * 0.5 + zo + dz * torch.arange(ns, dtype=torch.float64, device=device)
@@ -371,22 +373,31 @@ def _scpot(
         if sample_z.ndim != 1 or sample_z.numel() != ns:
             raise ValueError(f"sample_z must contain exactly ns={ns} positions")
         layer_z = sample_z.to(dtype=torch.float64, device=device) + zo
-    z2 = (layer_z.unsqueeze(1) - atom_z.unsqueeze(0)).square()
     positive_sap = torch.clamp(sap_tensor[atom_ielm], min=0.0)
     abs_sap = torch.abs(sap_tensor[atom_ielm])
-    vi_scale = positive_sap.unsqueeze(0).expand(nv_use, natm).clone()
-    vi_scale[0, :] = abs_sap
+    gh_use = gh[:nv_use].unsqueeze(1)
+    gk_use = gk[:nv_use].unsqueeze(1)
 
-    for term in range(4):
-        ex = b_all[term, atom_ielm].unsqueeze(0) * z2
-        exv = torch.where(ex < uf, torch.exp(-ex) * atom_ocr.unsqueeze(0), torch.zeros_like(ex))
-        weighted_st = torch.index_select(asf[:nv_use, term, :], 1, atom_ielm) * st
-        # The atom sum is a matrix product: (nv, natm) @ (natm, ns) -> (nv, ns).
-        # Writing it as a GEMM avoids materialising an (nv, ns, natm) temporary,
-        # which grows with patch area for surface supercells.
-        exv_t = exv.to(weighted_st.dtype).transpose(0, 1)
-        v[:nv_use, :] += weighted_st @ exv_t
-        vi[:nv_use, :] += 1j * (weighted_st.mul(vi_scale) @ exv_t)
+    # The atom sum is a matrix product, (nv, natm) @ (natm, ns) -> (nv, ns), done over
+    # chunks of atoms so the (nv, natm) structure-factor arrays never exist in full.
+    # For large surface supercells both nv and natm grow with patch size.
+    chunk = max(1, _SCPOT_CHUNK_ELEMENTS // max(nv_use, ns, 1))
+    for start in range(0, natm, chunk):
+        sl = slice(start, min(start + chunk, natm))
+        ielm_c = atom_ielm[sl]
+        gr = gh_use * (dx + xb[sl]).unsqueeze(0) + gk_use * (dy + yb[sl]).unsqueeze(0)
+        st = torch.complex(torch.cos(gr), torch.sin(gr))
+        z2 = (layer_z.unsqueeze(1) - atom_z[sl].unsqueeze(0)).square()
+        vi_scale = positive_sap[sl].unsqueeze(0).expand(nv_use, -1).clone()
+        vi_scale[0, :] = abs_sap[sl]
+        ocr_c = atom_ocr[sl].unsqueeze(0)
+        for term in range(4):
+            ex = b_all[term, ielm_c].unsqueeze(0) * z2
+            exv = torch.where(ex < uf, torch.exp(-ex) * ocr_c, torch.zeros_like(ex))
+            weighted_st = torch.index_select(asf[:nv_use, term, :], 1, ielm_c) * st
+            exv_t = exv.to(weighted_st.dtype).transpose(0, 1)
+            v[:nv_use, :] += weighted_st @ exv_t
+            vi[:nv_use, :] += 1j * (weighted_st.mul(vi_scale) @ exv_t)
 
     if iclr == -1 and negpos > 0:
         v[:, :] = -v
